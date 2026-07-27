@@ -53,9 +53,37 @@ def main() -> int:
         "no GPU); refreshes ranked_trials.json + evaluation_metrics.json after a ranking change.",
     )
     parser.add_argument("--no-eval", action="store_true", help="Skip recall@k evaluation against qrels.")
+    parser.add_argument(
+        "--cohort",
+        default=None,
+        help="Run only a fixed, recorded SUBSET of one track's patient topics (use with a single "
+        "--tracks value). The search space stays the full-track qrels pool; only the patient set "
+        "is subset. The chosen ids are pinned in data/trec/cohorts/trec<key>_<cohort>.json and "
+        "reused on re-run; a new --cohort excludes ids claimed by sibling cohorts (disjoint batches).",
+    )
+    parser.add_argument(
+        "--cohort-size", type=int, default=25, help="Cohort patient count for seeded selection (default 25)."
+    )
+    parser.add_argument(
+        "--cohort-seed", type=int, default=20210427,
+        help="Seed for the reproducible random subset (recorded in the manifest; default 20210427).",
+    )
+    parser.add_argument(
+        "--topics-file",
+        default=None,
+        help="Explicit patient ids for the cohort (one per line; '#' comments allowed), used on FIRST "
+        "creation instead of seeded selection. Ignored once the cohort manifest exists.",
+    )
+    parser.add_argument(
+        "--no-cohort-exclude-prior",
+        action="store_true",
+        help="Do NOT exclude ids already claimed by sibling cohort manifests (allow overlapping batches).",
+    )
     args = parser.parse_args()
 
     track_keys = args.tracks.split()
+    if args.cohort and len(track_keys) != 1:
+        parser.error("--cohort runs a subset of ONE track; pass a single --tracks value (e.g. --tracks 21).")
     return run_tracks(
         track_keys,
         config_path=args.config,
@@ -68,6 +96,11 @@ def main() -> int:
         force_reindex=args.reindex,
         force_rematch=args.rematch,
         rerank=args.rerank,
+        cohort=args.cohort,
+        cohort_size=args.cohort_size,
+        cohort_seed=args.cohort_seed,
+        topics_file=args.topics_file,
+        cohort_exclude_prior=not args.no_cohort_exclude_prior,
     )
 
 

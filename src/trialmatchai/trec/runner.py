@@ -21,6 +21,7 @@ from trialmatchai.orchestration import (
 )
 from trialmatchai.matching.trial_ranker import rerank_patient_dir
 from trialmatchai.trec import qrels as qrels_mod
+from trialmatchai.trec.cohort import read_topics_file, resolve_cohort
 from trialmatchai.trec.corpus import TrackSpec, resolve_tracks
 from trialmatchai.trec.topics import import_topics
 from trialmatchai.utils.file_utils import write_json_file
@@ -53,10 +54,11 @@ def _track_config(base_config: Dict[str, Any], spec: TrackSpec) -> Dict[str, Any
     return cfg
 
 
-def _rerank_track(spec: TrackSpec, *, evaluate: bool = True) -> None:
-    """Re-rank every finished patient in a track's results dir from cached CoT outputs,
-    then re-evaluate against the official qrels. No model inference."""
-    output_dir = Path(spec.output_dir)
+def _rerank_track(spec: TrackSpec, *, output_dir: Path, evaluate: bool = True) -> None:
+    """Re-rank every finished patient in a results dir from cached CoT outputs,
+    then re-evaluate against the official qrels. No model inference. ``output_dir``
+    is the track's results dir, or a cohort's results dir when a subset is run."""
+    output_dir = Path(output_dir)
     if not output_dir.is_dir():
         logger.warning("Rerank: results dir missing for track %s (%s)", spec.key, output_dir)
         return
@@ -86,6 +88,11 @@ def run_tracks(
     force_reindex: bool = False,
     force_rematch: bool = False,
     rerank: bool = False,
+    cohort: str | None = None,
+    cohort_size: int = 25,
+    cohort_seed: int = 20210427,
+    topics_file: str | None = None,
+    cohort_exclude_prior: bool = True,
 ) -> int:
     """Run the TREC e2e for each track. Returns a process exit code.
 
@@ -93,6 +100,13 @@ def run_tracks(
     ``<data_dir>/processed_*`` but can point elsewhere (e.g. prepared data on a
     separate mount) while the index and run outputs live under ``data_dir``. The
     per-track corpus is derived from the official qrels.
+
+    ``cohort`` restricts matching to a fixed, recorded subset of ONE track's
+    patient topics (seeded random of ``cohort_size``, or the ids in
+    ``topics_file``) while the **search space stays the full-track qrels pool** —
+    only the patient set is subset, the index is unchanged. The chosen ids are
+    pinned in a manifest and reused on re-run; a new cohort excludes ids already
+    claimed by sibling cohorts (``cohort_exclude_prior``) so batches are disjoint.
     """
     base_config = load_config(config_path)
     data_dir = Path(data_dir)
@@ -106,28 +120,62 @@ def run_tracks(
         logger.info("================ TREC track %s ================", spec.key)
         cfg = _track_config(base_config, spec)
 
+        # Optional cohort: restrict to a fixed subset of this track's patients. Repoints
+        # the patient inputs + output dir at the cohort's own dirs (materializing the
+        # subset's profiles); the index/db_path and the qrels-derived corpus pool below
+        # are untouched, so the search space stays the full-track judged union.
+        output_dir = Path(spec.output_dir)
+        cohort_ctx = None
+        if cohort:
+            try:
+                explicit = read_topics_file(topics_file) if topics_file else None
+                cohort_ctx = resolve_cohort(
+                    spec,
+                    name=cohort,
+                    size=cohort_size,
+                    seed=cohort_seed,
+                    results_root=results_root,
+                    explicit_ids=explicit,
+                    exclude_prior=cohort_exclude_prior,
+                )
+            except Exception:
+                logger.exception("Cohort resolution failed for track %s", spec.key)
+                failures += 1
+                continue
+            cfg["patient_inputs"]["profile_dir"] = str(cohort_ctx.profile_dir)
+            cfg["patient_inputs"]["summary_dir"] = str(cohort_ctx.summary_dir)
+            cfg["paths"]["output_dir"] = str(cohort_ctx.output_dir)
+            output_dir = cohort_ctx.output_dir
+            logger.info(
+                "Track %s -> cohort '%s': %s patient(s); search space = full-track qrels pool (unchanged).",
+                spec.key, cohort, len(cohort_ctx.ids),
+            )
+
         # Re-rank only: re-apply ranking logic to a finished run's cached CoT outputs and
         # re-evaluate (no inference). Refreshes ranked_trials.json + evaluation_metrics.json.
         if rerank:
             try:
-                _rerank_track(spec, evaluate=evaluate)
+                _rerank_track(spec, output_dir=output_dir, evaluate=evaluate)
             except Exception:
                 logger.exception("Rerank failed for track %s", spec.key)
                 failures += 1
             continue
 
         # 1) Acquire official topics -> canonical profiles + summaries (idempotent).
-        try:
-            import_topics(
-                spec.key,
-                trec_dir=spec.trec_dir,
-                profile_dir=spec.profile_dir,
-                summary_dir=spec.summary_dir,
-            )
-        except Exception:
-            logger.exception("Topic import failed for track %s", spec.key)
-            failures += 1
-            continue
+        # A cohort already materialized its subset's profiles in resolve_cohort, so the
+        # full-track import is skipped (we only want the subset's patients on disk).
+        if cohort_ctx is None:
+            try:
+                import_topics(
+                    spec.key,
+                    trec_dir=spec.trec_dir,
+                    profile_dir=spec.profile_dir,
+                    summary_dir=spec.summary_dir,
+                )
+            except Exception:
+                logger.exception("Topic import failed for track %s", spec.key)
+                failures += 1
+                continue
 
         # 2) Official qrels -> per-track corpus pool.
         try:
@@ -173,11 +221,12 @@ def run_tracks(
             failures += 1
             continue
 
-        # 6) Evaluate recall@k against the same qrels.
+        # 6) Evaluate recall@k against the same (full-track) qrels. A cohort scores only
+        # its own patients (the only ones present in output_dir) against the full pool.
         if evaluate:
             try:
-                metrics = qrels_mod.evaluate(qrels, spec.output_dir)
-                metrics_path = Path(spec.output_dir) / "evaluation_metrics.json"
+                metrics = qrels_mod.evaluate(qrels, output_dir)
+                metrics_path = Path(output_dir) / "evaluation_metrics.json"
                 write_json_file(metrics, str(metrics_path))
                 logger.info(
                     "Track %s metrics: %s -> %s",
@@ -187,7 +236,7 @@ def run_tracks(
                 )
             except Exception:
                 logger.exception("Evaluation failed for track %s", spec.key)
-        logger.info("Track %s done -> %s", spec.key, spec.output_dir)
+        logger.info("Track %s done -> %s", spec.key, output_dir)
 
     # All tracks done — release the shared GPU engines once.
     free_models()
